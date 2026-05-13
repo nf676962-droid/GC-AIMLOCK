@@ -1,0 +1,1251 @@
+-- // Ultra CamLock v13 | Smart Hitbox Engine — Maximum Hit Probability
+-- // โหมด Hitbox ใหม่: คำนวณจุดที่ยิงโดนโอกาสสูงสุด
+-- // คำนวณจาก: ขนาด hitbox | ระยะ | velocity | fall speed | ping | FOV angle
+-- //            exposure ratio | bone visibility | angular size | prediction confidence
+
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService     = game:GetService("TweenService")
+local Stats            = game:GetService("Stats")
+local Camera           = workspace.CurrentCamera
+local LocalPlayer      = Players.LocalPlayer
+local Mouse            = LocalPlayer:GetMouse()
+
+-- ================== State ==================
+local CamLockEnabled   = false
+local ShiftLockEnabled = false
+local TargetPart       = "HumanoidRootPart"
+local SelectedPlayer   = nil
+local FOVRadius        = 180
+local GRAVITY          = 196.2
+
+local LockMode = "ultra"  -- "camlock" | "static" | "ultra"
+
+local savedUIPos  = nil
+local _uiTweening = false
+
+-- ================== Velocity History ==================
+local velHistory = {}
+local HIST_SIZE  = 12
+
+local function PushHistory(part, vel)
+    if not velHistory[part] then velHistory[part] = {} end
+    local h = velHistory[part]
+    table.insert(h, { v = vel, t = tick() })
+    if #h > HIST_SIZE then table.remove(h, 1) end
+end
+
+local _visCache       = {}
+local _boneCache      = {}
+local _hitboxCache    = {}   -- cache ผล SmartHitbox ต่อ char
+local _lastHadTarget  = nil
+local _lastDotColor   = nil
+local _visFrame       = 0
+local _stickyFrames   = 0
+local STICKY_GRACE    = 8
+
+local function ClearAllHistory()
+    velHistory    = {}
+    _visCache     = {}
+    _boneCache    = {}
+    _hitboxCache  = {}
+    _lastHadTarget = nil
+    _lastDotColor  = nil
+    _stickyFrames  = 0
+end
+
+-- ================== Motion Stats ==================
+local function GetAcceleration(part)
+    local h = velHistory[part]
+    if not h or #h < 2 then return Vector3.new(0,0,0) end
+    local acc, totalW = Vector3.new(0,0,0), 0
+    for i = 2, #h do
+        local dt = h[i].t - h[i-1].t
+        if dt > 0.0001 then
+            local w = math.exp((i - #h) * 0.35)
+            acc    = acc + (h[i].v - h[i-1].v) / dt * w
+            totalW = totalW + w
+        end
+    end
+    return totalW > 0 and (acc / totalW) or Vector3.new(0,0,0)
+end
+
+local function GetJerk(part)
+    local h = velHistory[part]
+    if not h or #h < 3 then return Vector3.new(0,0,0) end
+    local n   = #h
+    local dt1 = h[n].t   - h[n-1].t
+    local dt2 = h[n-1].t - h[n-2].t
+    if dt1 < 0.0001 or dt2 < 0.0001 then return Vector3.new(0,0,0) end
+    local a1 = (h[n].v - h[n-1].v) / dt1
+    local a2 = (h[n-1].v - h[n-2].v) / dt2
+    return (a1 - a2) / ((dt1 + dt2) * 0.5)
+end
+
+-- ================== Ping cache ==================
+local cachedPing = 70
+local pingTimer  = 0
+
+local function UpdatePing(dt)
+    pingTimer = pingTimer + dt
+    if pingTimer < 0.5 then return end
+    pingTimer = 0
+    local ok, v = pcall(function()
+        return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+    end)
+    cachedPing = (ok and type(v)=="number") and math.clamp(v, 10, 600) or 70
+end
+
+-- ================== Prediction (Body / Head) ==================
+local function PredictPosition(part, dt)
+    local pos   = part.Position
+    local vel   = part.AssemblyLinearVelocity
+    local accel = GetAcceleration(part)
+    local jerk  = GetJerk(part)
+    local t     = (cachedPing / 1000) + (dt or 0) + 0.008
+
+    local pred = pos
+        + vel   * t
+        + accel * (0.5 * t * t)
+        + jerk  * ((1/6) * t * t * t)
+
+    local gComp = 0
+    if     vel.Y < -3 then gComp = -GRAVITY * t * t * 0.06
+    elseif vel.Y >  3 then gComp = -GRAVITY * t * t * 0.03
+    end
+    pred = Vector3.new(pred.X, pred.Y + gComp, pred.Z)
+
+    local hVel = Vector3.new(vel.X, 0, vel.Z)
+    local hSpd = hVel.Magnitude
+    if hSpd > 12 then
+        pred = pred + hVel.Unit * ((hSpd - 12) * 0.0015)
+    end
+
+    local camDist  = (pos - Camera.CFrame.Position).Magnitude
+    local maxShift = math.max(1.2, camDist * 0.12)
+    local shift    = pred - pos
+    if shift.Magnitude > maxShift then
+        pred = pos + shift.Unit * maxShift
+    end
+
+    return pred
+end
+
+-- ================== Visibility ==================
+local _visRp = RaycastParams.new()
+_visRp.FilterType = Enum.RaycastFilterType.Exclude
+
+local _VIS_OFFSETS = {
+    Vector3.new(0,  0,   0),
+    Vector3.new(0,  0.9, 0),
+    Vector3.new(0, -0.9, 0),
+}
+
+local function IsPartVisible(part, myChar, myOrigin)
+    local tChar = part.Parent
+    for _, off in ipairs(_VIS_OFFSETS) do
+        local dest = part.Position + off
+        local r = workspace:Raycast(myOrigin, dest - myOrigin, _visRp)
+        if not r then return true end
+        if r.Instance:IsDescendantOf(tChar) then return true end
+        if (r.Position - dest).Magnitude < 4 then return true end
+    end
+    return false
+end
+
+local function IsVisible(part)
+    if not part then return false end
+    local myChar = LocalPlayer.Character
+    if not myChar then return false end
+    local myRoot = myChar:FindFirstChild("HumanoidRootPart")
+    if not myRoot then return false end
+
+    local key    = tostring(part)
+    local cached = _visCache[key]
+    if cached and (_visFrame - cached.frame) < 4 then return cached.result end
+
+    _visRp.FilterDescendantsInstances = {myChar}
+    local myOrigin = myRoot.Position + Vector3.new(0, 1.5, 0)
+    local result   = IsPartVisible(part, part.Parent, myOrigin)
+
+    _visCache[key] = {result=result, frame=_visFrame}
+    return result
+end
+
+local _VIS_HITBOX_CHECK = {
+    "HumanoidRootPart","UpperTorso","Head","LowerTorso",
+    "LeftUpperArm","RightUpperArm","LeftUpperLeg","RightUpperLeg",
+}
+
+local function IsAnyHitboxVisible(char)
+    local myChar = LocalPlayer.Character
+    if not myChar then return false end
+    local myRoot = myChar:FindFirstChild("HumanoidRootPart")
+    if not myRoot then return false end
+    _visRp.FilterDescendantsInstances = {myChar}
+    local myOrigin = myRoot.Position + Vector3.new(0, 1.5, 0)
+    for _, boneName in ipairs(_VIS_HITBOX_CHECK) do
+        local p = char:FindFirstChild(boneName)
+        if p and p:IsA("BasePart") and IsPartVisible(p, char, myOrigin) then
+            return true
+        end
+    end
+    return false
+end
+
+-- ================================================================
+-- ███████╗███╗   ███╗ █████╗ ██████╗ ████████╗    ██╗  ██╗██╗████████╗
+-- ██╔════╝████╗ ████║██╔══██╗██╔══██╗╚══██╔══╝    ██║  ██║██║╚══██╔══╝
+-- ███████╗██╔████╔██║███████║██████╔╝   ██║       ███████║██║   ██║
+-- ╚════██║██║╚██╔╝██║██╔══██║██╔══██╗   ██║       ██╔══██║██║   ██║
+-- ███████║██║ ╚═╝ ██║██║  ██║██║  ██║   ██║       ██║  ██║██║   ██║
+-- ╚══════╝╚═╝     ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝   ╚═╝       ╚═╝  ╚═╝╚═╝   ╚═╝
+-- ENGINE v13 — คำนวณจุดที่ยิงโดนโอกาสสูงสุด
+-- ================================================================
+
+--[[
+  SMART HIT PROBABILITY SCORE per bone:
+
+  ฟังก์ชัน score รวมหลายปัจจัยทั้งหมด:
+
+  1. ANGULAR_SIZE_SCORE
+     ขนาดของ bone บนจอ (angular solid angle)
+     bone ที่ใหญ่กว่า = โอกาสยิงโดนมากกว่า
+     คำนวณจาก Size * renderScale / camDist
+
+  2. VISIBILITY_SCORE
+     จำนวน ray ที่ผ่าน vs ถูกบัง
+     bone ที่โดนบังบางส่วน = score ลด proportionally
+
+  3. EXPOSURE_ANGLE_SCORE
+     มุมที่ bone หันเข้าหากล้อง (facing factor)
+     bone ที่ face ตรงๆ กล้อง = พื้นที่โดนยิงใหญ่กว่า
+
+  4. VELOCITY_STABILITY_SCORE
+     ยิ่ง bone เคลื่อนที่เร็ว = ยิ่งยาก
+     คำนวณจาก velocity magnitude แบบ weighted
+
+  5. FALL_COMPENSATION_SCORE
+     ถ้าเป้าตกอิสระ (vel.Y < -10) = head จะอยู่ต่ำกว่า predicted
+     ปรับ weight ของ head ลง / ให้ torso มากขึ้น
+
+  6. DISTANCE_SCORE
+     ระยะใกล้ = score สูง (inverse square law)
+
+  7. FOV_CENTRALITY_SCORE
+     bone ที่อยู่กลางจอมากกว่า = เล็งง่ายกว่า = โอกาสยิงสูง
+
+  8. PREDICTION_CONFIDENCE
+     ถ้า jerk สูง (เป้าเบรคกะทันหัน) = confidence ต่ำ
+     เลือก bone ที่ predict ได้ง่ายกว่า
+
+  9. HEALTH_BASED_WEIGHT (bonus)
+     ถ้า HP ต่ำ = เน้น Head (one-shot) / HP สูง = เน้น torso (ง่ายกว่า)
+]]
+
+-- ── Bone definitions พร้อม hitbox size จริง (approx studs) ──
+local SMART_BONES = {
+    --   name                  baseW  baseH  faceUp  isTorso isHead isLeg
+    { name="UpperTorso",    w=2.0, h=1.8, faceUp=false, torso=true  },
+    { name="LowerTorso",    w=2.0, h=1.2, faceUp=false, torso=true  },
+    { name="HumanoidRootPart", w=2.0, h=2.0, faceUp=false, torso=true  },
+    { name="Head",          w=1.3, h=1.3, faceUp=true,  head=true   },
+    { name="LeftUpperArm",  w=1.0, h=1.2, faceUp=false, arm=true    },
+    { name="RightUpperArm", w=1.0, h=1.2, faceUp=false, arm=true    },
+    { name="LeftUpperLeg",  w=1.0, h=1.4, faceUp=false, leg=true    },
+    { name="RightUpperLeg", w=1.0, h=1.4, faceUp=false, leg=true    },
+}
+
+-- ── Multi-ray per bone (5 rays: center + 4 corners) ──
+local BONE_SAMPLE_OFFSETS = {
+    Vector3.new( 0,    0,    0),  -- center
+    Vector3.new( 0.4,  0.5,  0),  -- top-right
+    Vector3.new(-0.4,  0.5,  0),  -- top-left
+    Vector3.new( 0.4, -0.5,  0),  -- bottom-right
+    Vector3.new(-0.4, -0.5,  0),  -- bottom-left
+}
+
+-- ── คำนวณ exposure score จากจำนวน ray ที่ผ่าน ──
+local function GetBoneExposure(part, myChar, myOrigin)
+    local tChar = part.Parent
+    _visRp.FilterDescendantsInstances = {myChar}
+    local hits, total = 0, 0
+
+    for _, off in ipairs(BONE_SAMPLE_OFFSETS) do
+        total = total + 1
+        local dest = part.Position + off
+        local r    = workspace:Raycast(myOrigin, dest - myOrigin, _visRp)
+        if not r then
+            hits = hits + 1
+        elseif r.Instance:IsDescendantOf(tChar) then
+            hits = hits + 1
+        elseif (r.Position - dest).Magnitude < 3 then
+            hits = hits + 1
+        end
+    end
+
+    return hits / total  -- 0.0 = บังหมด | 1.0 = โล่งหมด
+end
+
+-- ── Angular size บนจอ (solid angle approximation) ──
+local function GetAngularSize(part, boneW, boneH, camPos)
+    local dist = (part.Position - camPos).Magnitude
+    if dist < 0.1 then return 1.0 end
+    -- Project ขนาดจริงเป็น pixel ratio แบบ approximate
+    local fovFactor = Camera.FieldOfView / 70  -- normalize กับ FOV 70
+    local angW = boneW / dist / fovFactor
+    local angH = boneH / dist / fovFactor
+    return math.clamp(angW * angH * 80, 0.01, 1.0)  -- normalize
+end
+
+-- ── Facing factor: bone หันเข้าหากล้องมากแค่ไหน ──
+local function GetFacingFactor(part, camPos)
+    local toCam  = (camPos - part.Position).Unit
+    local faceVec = part.CFrame.LookVector  -- forward ของ bone
+    -- dot product: 1 = หันตรง | 0 = เฉียง | -1 = หันหลัง
+    local dot = math.abs(faceVec:Dot(toCam))
+    -- bone ด้านข้างก็โดนยิงได้ เอา max ของ dot และ upVec
+    local sideVec = part.CFrame.RightVector
+    local sideDot = math.abs(sideVec:Dot(toCam))
+    return math.max(dot, sideDot) * 0.5 + 0.5  -- remap 0.5..1.0
+end
+
+-- ── Prediction confidence: ยิ่ง jerk สูง ยิ่งไม่แน่นอน ──
+local function GetPredictionConfidence(rootPart)
+    local jerk = GetJerk(rootPart)
+    local jMag = jerk.Magnitude
+    -- jerk > 300 = เป้าเบรคกะทันหัน, confidence ต่ำ
+    return math.clamp(1 - jMag / 400, 0.2, 1.0)
+end
+
+-- ── Velocity instability ──
+local function GetVelocityStability(vel)
+    local hSpd = Vector3.new(vel.X, 0, vel.Z).Magnitude
+    local vSpd = math.abs(vel.Y)
+    -- เร็วมาก = ยิงยาก = stability ต่ำ
+    local hStab = math.clamp(1 - hSpd / 40, 0.1, 1.0)
+    local vStab = math.clamp(1 - vSpd / 60, 0.1, 1.0)
+    return hStab * 0.6 + vStab * 0.4
+end
+
+-- ── HP-based head bonus ──
+local function GetHPWeight(char, boneInfo)
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return 1.0 end
+    local hp    = hum.Health
+    local maxHp = hum.MaxHealth
+    local ratio = (maxHp > 0) and (hp / maxHp) or 1.0
+
+    if boneInfo.head then
+        -- HP สูง: head ยังไม่เน้น (ยิงตายยาก ไม่คุ้ม) → 0.8
+        -- HP ต่ำ (< 30%): head มีค่ามาก (one-shot) → 2.0
+        return 0.8 + (1 - ratio) * 1.2 * 1.0
+    elseif boneInfo.torso then
+        -- torso: มีค่าสม่ำเสมอ
+        return 1.0
+    else
+        return 0.85
+    end
+end
+
+-- ── Fall compensation: ถ้าตกอิสระ head จะ overshoot ──
+local function GetFallPenalty(vel, boneInfo)
+    if not boneInfo.head then return 1.0 end
+    local fallSpd = vel.Y
+    if fallSpd > -5 then return 1.0 end
+    -- ตกเร็ว → head ยิ่งยาก (prediction error สูง)
+    return math.clamp(1 + fallSpd / 80, 0.3, 1.0)
+end
+
+-- ── FOV centrality ──
+local function GetFOVCentrality(part)
+    local sp, ok = Camera:WorldToViewportPoint(part.Position)
+    if not ok then return 0.0 end
+    local center = Camera.ViewportSize / 2
+    local dist2D = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+    -- ยิ่งใกล้กลาง = ดี
+    return math.clamp(1 - dist2D / (FOVRadius * 1.5), 0.0, 1.0)
+end
+
+-- ── Distance score (inverse square, normalize กับ ~50 studs) ──
+local function GetDistanceScore(part, camPos)
+    local dist = (part.Position - camPos).Magnitude
+    return math.clamp(50 / (dist + 10), 0.05, 1.0)
+end
+
+-- ================================================================
+-- ██████╗ ███████╗███████╗██╗   ██╗██╗  ████████╗
+-- ██╔══██╗██╔════╝██╔════╝██║   ██║██║  ╚══██╔══╝
+-- ██████╔╝█████╗  ███████╗██║   ██║██║     ██║
+-- ██╔══██╗██╔══╝  ╚════██║██║   ██║██║     ██║
+-- ██║  ██║███████╗███████║╚██████╔╝███████╗██║
+-- ╚═╝  ╚═╝╚══════╝╚══════╝ ╚═════╝ ╚══════╝╚═╝
+--  SMART HIT PROBABILITY → returns predicted world position
+-- ================================================================
+
+local function SmartHitboxPoint(char, rootPart, dt)
+    local myChar = LocalPlayer.Character
+    if not myChar then return rootPart.Position end
+    local myRoot = myChar:FindFirstChild("HumanoidRootPart")
+    if not myRoot then return rootPart.Position end
+
+    -- ── Cache ทุก 3 frame (ประหยัด CPU บนมือถือ) ──
+    local key    = tostring(char)
+    local cached = _hitboxCache[key]
+    if cached and (_visFrame - cached.frame) < 3 then
+        return cached.pos, cached.part
+    end
+
+    _visRp.FilterDescendantsInstances = {myChar}
+    local myOrigin     = myRoot.Position + Vector3.new(0, 1.5, 0)
+    local camPos       = Camera.CFrame.Position
+    local rootVel      = rootPart.AssemblyLinearVelocity
+    local stability    = GetVelocityStability(rootVel)
+    local confidence   = GetPredictionConfidence(rootPart)
+    local pingT        = (cachedPing / 1000) + (dt or 0) + 0.008
+
+    local bestScore    = -math.huge
+    local bestPos      = nil
+    local bestPart     = nil
+
+    for _, boneInfo in ipairs(SMART_BONES) do
+        local p = char:FindFirstChild(boneInfo.name)
+        if p and p:IsA("BasePart") then
+
+            -- ── 1. Exposure (multi-ray) ──
+            local exposure = GetBoneExposure(p, myChar, myOrigin)
+            if exposure > 0.05 then  -- ต้องมองเห็นอย่างน้อย 1 ray
+
+                -- ── 2. Angular size ──
+                local angSize = GetAngularSize(p, boneInfo.w, boneInfo.h, camPos)
+
+                -- ── 3. Facing ──
+                local facing  = GetFacingFactor(p, camPos)
+
+                -- ── 4. Velocity stability ──
+                -- bone ขา/แขน เคลื่อนที่มากกว่า torso → penalty เพิ่ม
+                local bonePenalty = (boneInfo.leg or boneInfo.arm) and 0.75 or 1.0
+                local stabScore   = stability * bonePenalty
+
+                -- ── 5. Fall penalty (head) ──
+                local fallPen  = GetFallPenalty(rootVel, boneInfo)
+
+                -- ── 6. Distance ──
+                local distScore = GetDistanceScore(p, camPos)
+
+                -- ── 7. FOV centrality ──
+                local fovScore  = GetFOVCentrality(p)
+
+                -- ── 8. HP weight ──
+                local hpWeight  = GetHPWeight(char, boneInfo)
+
+                -- ── 9. Prediction confidence ──
+                -- torso confidence สูงกว่า head (ใหญ่กว่า + ล็อคง่ายกว่า)
+                local confScore = boneInfo.head and (confidence * 0.85) or confidence
+
+                -- ── FINAL SCORE ──
+                -- weighted product → ทุกปัจจัยต้องดีพอสมควรทั้งหมด
+                local score = exposure     ^ 1.4   -- visibility สำคัญที่สุด
+                            * angSize      ^ 0.9   -- ขนาดสำคัญมาก
+                            * facing       ^ 0.5   -- facing ปานกลาง
+                            * stabScore    ^ 0.7   -- stability สำคัญพอสมควร
+                            * fallPen      ^ 1.0   -- fall penalty สำคัญ
+                            * distScore    ^ 0.4   -- ระยะใกล้ bonus เล็กน้อย
+                            * fovScore     ^ 0.6   -- fov centrality
+                            * hpWeight     ^ 0.8   -- hp weight
+                            * confScore    ^ 0.5   -- confidence
+
+                if score > bestScore then
+                    bestScore = score
+                    bestPart  = p
+
+                    -- ── คำนวณ predicted world position ของ bone นี้ ──
+                    local vel   = p.AssemblyLinearVelocity
+                    local accel = GetAcceleration(rootPart)
+                    local jerk  = GetJerk(rootPart)
+
+                    -- 3rd-order Taylor prediction สำหรับ bone นี้
+                    local pred = p.Position
+                        + vel   * pingT
+                        + accel * (0.5 * pingT * pingT)
+                        + jerk  * ((1/6) * pingT * pingT * pingT)
+
+                    -- Gravity compensation
+                    local gComp = 0
+                    if     vel.Y < -5 then gComp = -GRAVITY * pingT * pingT * 0.05
+                    elseif vel.Y >  3 then gComp = -GRAVITY * pingT * pingT * 0.02
+                    end
+                    pred = Vector3.new(pred.X, pred.Y + gComp, pred.Z)
+
+                    -- Fall arc compensation สำหรับ head โดยเฉพาะ
+                    if boneInfo.head and rootVel.Y < -8 then
+                        -- head ตกเร็ว → shift ขึ้นเล็กน้อยเพื่อชดเชย
+                        pred = Vector3.new(pred.X, pred.Y - rootVel.Y * pingT * 0.03, pred.Z)
+                    end
+
+                    -- Clamp: จำกัด lead ไม่ให้ไกลเกิน bone size
+                    local maxLead = math.max(boneInfo.w, boneInfo.h) * 1.5
+                    local shift   = pred - p.Position
+                    if shift.Magnitude > maxLead then
+                        pred = p.Position + shift.Unit * maxLead
+                    end
+
+                    -- Blend ด้วย confidence: ถ้า confidence ต่ำ → ดึงกลับ bone position มากขึ้น
+                    bestPos = p.Position:Lerp(pred, confScore)
+                end
+            end
+        end
+    end
+
+    -- Fallback: ถ้าไม่มี bone เลย
+    if not bestPos then
+        bestPos  = rootPart.Position
+        bestPart = rootPart
+    end
+
+    _hitboxCache[key] = {pos=bestPos, part=bestPart, frame=_visFrame}
+    return bestPos, bestPart
+end
+
+-- ================== GetBestBone ==================
+local function GetBestBone(char)
+    local key    = tostring(char)
+    local cached = _boneCache[key]
+    if cached and (_visFrame - cached.frame) < 3 then return cached.part end
+
+    local part
+    if TargetPart == "Head" then
+        part = char:FindFirstChild("Head") or char:FindFirstChild("UpperTorso")
+            or char:FindFirstChild("HumanoidRootPart")
+    elseif TargetPart == "Hitbox" then
+        -- Smart Hitbox: return best bone part (pos คำนวณใน loop)
+        local root = char:FindFirstChild("HumanoidRootPart")
+        if root then
+            local _, bp = SmartHitboxPoint(char, root, 0)
+            part = bp or root
+        else
+            part = char:FindFirstChild("UpperTorso")
+        end
+    else
+        -- Body mode
+        part = char:FindFirstChild("HumanoidRootPart")
+            or char:FindFirstChild("UpperTorso")
+    end
+
+    _boneCache[key] = {part=part, frame=_visFrame}
+    return part
+end
+
+-- ================== Target Finder ==================
+local function GetTarget()
+    if SelectedPlayer then
+        local found = false
+        for _,p in ipairs(Players:GetPlayers()) do
+            if p==SelectedPlayer then found=true; break end
+        end
+        if not found then SelectedPlayer=nil; _stickyFrames=0; return nil end
+
+        local char = SelectedPlayer.Character
+        if not char then _stickyFrames=0; return nil end
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if not hum or hum.Health <= 0 then _stickyFrames=0; return nil end
+
+        local part = GetBestBone(char)
+        if not part then _stickyFrames=0; return nil end
+
+        if not IsVisible(part) then
+            _stickyFrames = _stickyFrames + 1
+            if _stickyFrames > STICKY_GRACE then return nil end
+            return part
+        end
+        _stickyFrames = 0
+        return part
+    end
+
+    local center = Camera.ViewportSize / 2
+    local best, bestD = nil, FOVRadius
+
+    for _,plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and plr.Character then
+            local hum = plr.Character:FindFirstChildOfClass("Humanoid")
+            if hum and hum.Health > 0 then
+                if IsAnyHitboxVisible(plr.Character) then
+                    local p = GetBestBone(plr.Character)
+                    if p then
+                        local sp, ok = Camera:WorldToViewportPoint(p.Position)
+                        if ok then
+                            local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+                            if d < bestD then bestD=d; best=p end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+-- ========================================================
+-- ============= ULTRA CAMLOCK v13 — UI ===================
+-- ========================================================
+
+local C = {
+    bg        = Color3.fromRGB(7,    7,  13),
+    panel     = Color3.fromRGB(13,  13,  21),
+    card      = Color3.fromRGB(19,  19,  31),
+    accent    = Color3.fromRGB(255,  50,  50),
+    accentDim = Color3.fromRGB(120,  20,  20),
+    green     = Color3.fromRGB(50,  220, 110),
+    blue      = Color3.fromRGB(60,  140, 255),
+    orange    = Color3.fromRGB(255, 155,  40),
+    cyan      = Color3.fromRGB(40,  210, 240),
+    gold      = Color3.fromRGB(255, 200,  70),
+    purple    = Color3.fromRGB(180,  80, 255),
+    text      = Color3.fromRGB(230, 230, 240),
+    subtext   = Color3.fromRGB(120, 120, 148),
+    white     = Color3.new(1,1,1),
+    minibar   = Color3.fromRGB(10,  10,  18),
+}
+
+local function Tween(obj, props, t, style, dir)
+    TweenService:Create(obj,
+        TweenInfo.new(t or 0.18, style or Enum.EasingStyle.Quad, dir or Enum.EasingDirection.Out),
+        props):Play()
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.ResetOnSpawn=false; ScreenGui.IgnoreGuiInset=true
+ScreenGui.ZIndexBehavior=Enum.ZIndexBehavior.Sibling
+ScreenGui.DisplayOrder=1; ScreenGui.Parent=LocalPlayer:WaitForChild("PlayerGui")
+
+local W, H = 620, 190
+local DEFAULT_POS = UDim2.new(0.5, -W/2, 0.03, 0)
+
+local MainFrame = Instance.new("Frame")
+MainFrame.Size=UDim2.new(0,W,0,H); MainFrame.Position=DEFAULT_POS
+MainFrame.BackgroundColor3=C.bg; MainFrame.Active=true
+MainFrame.Draggable=true; MainFrame.Parent=ScreenGui
+Instance.new("UICorner",MainFrame).CornerRadius=UDim.new(0,16)
+local mainStroke=Instance.new("UIStroke",MainFrame)
+mainStroke.Color=C.accent; mainStroke.Thickness=1.2
+
+local glowLine=Instance.new("Frame")
+glowLine.Size=UDim2.new(0,180,0,2); glowLine.Position=UDim2.new(0.5,-90,0,0)
+glowLine.BackgroundColor3=C.accent; glowLine.BorderSizePixel=0
+glowLine.ZIndex=3; glowLine.Parent=MainFrame
+Instance.new("UICorner",glowLine).CornerRadius=UDim.new(1,0)
+
+MainFrame:GetPropertyChangedSignal("Position"):Connect(function()
+    if MainFrame.Visible and not _uiTweening then savedUIPos=MainFrame.Position end
+end)
+
+-- ─── TOP BAR ───
+local TopBar=Instance.new("Frame")
+TopBar.Size=UDim2.new(1,0,0,42); TopBar.BackgroundColor3=C.panel
+TopBar.BorderSizePixel=0; TopBar.ZIndex=2; TopBar.Parent=MainFrame
+Instance.new("UICorner",TopBar).CornerRadius=UDim.new(0,16)
+local tbFill=Instance.new("Frame")
+tbFill.Size=UDim2.new(1,0,0,16); tbFill.Position=UDim2.new(0,0,1,-16)
+tbFill.BackgroundColor3=C.panel; tbFill.BorderSizePixel=0; tbFill.Parent=TopBar
+
+local LogoDot=Instance.new("Frame")
+LogoDot.Size=UDim2.new(0,9,0,9); LogoDot.Position=UDim2.new(0,13,0.5,-4)
+LogoDot.BackgroundColor3=C.accent; LogoDot.ZIndex=3; LogoDot.Parent=TopBar
+Instance.new("UICorner",LogoDot).CornerRadius=UDim.new(1,0)
+
+local TitleLabel=Instance.new("TextLabel")
+TitleLabel.Size=UDim2.new(0,170,0,22); TitleLabel.Position=UDim2.new(0,28,0.5,-11)
+TitleLabel.BackgroundTransparency=1; TitleLabel.Text="ULTRA CAMLOCK"
+TitleLabel.TextColor3=C.white; TitleLabel.Font=Enum.Font.GothamBold
+TitleLabel.TextSize=13; TitleLabel.ZIndex=3; TitleLabel.Parent=TopBar
+
+local VerBadge=Instance.new("Frame")
+VerBadge.Size=UDim2.new(0,26,0,15); VerBadge.Position=UDim2.new(0,200,0.5,-7)
+VerBadge.BackgroundColor3=C.accentDim; VerBadge.ZIndex=3; VerBadge.Parent=TopBar
+Instance.new("UICorner",VerBadge).CornerRadius=UDim.new(0,4)
+local VerTxt=Instance.new("TextLabel")
+VerTxt.Size=UDim2.new(1,0,1,0); VerTxt.BackgroundTransparency=1
+VerTxt.Text="v13"; VerTxt.TextColor3=C.accent
+VerTxt.Font=Enum.Font.GothamBold; VerTxt.TextSize=9
+VerTxt.ZIndex=4; VerTxt.Parent=VerBadge
+
+local StatusDot=Instance.new("Frame")
+StatusDot.Size=UDim2.new(0,7,0,7); StatusDot.Position=UDim2.new(0.5,-3,0.5,-3)
+StatusDot.BackgroundColor3=C.subtext; StatusDot.ZIndex=3; StatusDot.Parent=TopBar
+Instance.new("UICorner",StatusDot).CornerRadius=UDim.new(1,0)
+
+local StatusTxt=Instance.new("TextLabel")
+StatusTxt.Size=UDim2.new(0,220,0,20); StatusTxt.Position=UDim2.new(0.5,4,0.5,-10)
+StatusTxt.BackgroundTransparency=1; StatusTxt.Text="ปิดอยู่"
+StatusTxt.TextColor3=C.subtext; StatusTxt.Font=Enum.Font.Gotham
+StatusTxt.TextSize=11; StatusTxt.TextXAlignment=Enum.TextXAlignment.Left
+StatusTxt.ZIndex=3; StatusTxt.Parent=TopBar
+
+local HideBtn=Instance.new("TextButton")
+HideBtn.Size=UDim2.new(0,28,0,28); HideBtn.Position=UDim2.new(1,-36,0.5,-14)
+HideBtn.BackgroundColor3=C.card; HideBtn.Text="✕"
+HideBtn.TextColor3=C.subtext; HideBtn.Font=Enum.Font.GothamBold
+HideBtn.TextSize=13; HideBtn.ZIndex=4; HideBtn.Parent=TopBar
+Instance.new("UICorner",HideBtn).CornerRadius=UDim.new(1,0)
+HideBtn.MouseEnter:Connect(function() Tween(HideBtn,{BackgroundColor3=C.accent,TextColor3=C.white}) end)
+HideBtn.MouseLeave:Connect(function() Tween(HideBtn,{BackgroundColor3=C.card,TextColor3=C.subtext}) end)
+
+-- ══════════════════════════════════════════════
+-- MINI BAR
+-- ══════════════════════════════════════════════
+local MB_W, MB_H = 220, 38
+local MB_DEFAULT = UDim2.new(0.5,-MB_W/2, 0.03, 0)
+local savedMiniPos = nil
+
+local MiniBar=Instance.new("Frame")
+MiniBar.Size=UDim2.new(0,MB_W,0,MB_H); MiniBar.Position=MB_DEFAULT
+MiniBar.BackgroundColor3=C.minibar; MiniBar.Active=true
+MiniBar.Draggable=true; MiniBar.Visible=false; MiniBar.ZIndex=12; MiniBar.Parent=ScreenGui
+Instance.new("UICorner",MiniBar).CornerRadius=UDim.new(1,0)
+local mbStroke=Instance.new("UIStroke",MiniBar)
+mbStroke.Color=C.accent; mbStroke.Thickness=1; mbStroke.Transparency=0.3
+
+local mbDot=Instance.new("Frame")
+mbDot.Size=UDim2.new(0,8,0,8); mbDot.Position=UDim2.new(0,12,0.5,-4)
+mbDot.BackgroundColor3=C.subtext; mbDot.ZIndex=13; mbDot.Parent=MiniBar
+Instance.new("UICorner",mbDot).CornerRadius=UDim.new(1,0)
+
+local mbIcon=Instance.new("TextLabel")
+mbIcon.Size=UDim2.new(0,20,1,0); mbIcon.Position=UDim2.new(0,26,0,0)
+mbIcon.BackgroundTransparency=1; mbIcon.Text="⚡"; mbIcon.TextColor3=C.accent
+mbIcon.Font=Enum.Font.GothamBold; mbIcon.TextSize=14; mbIcon.ZIndex=13; mbIcon.Parent=MiniBar
+
+local mbTitle=Instance.new("TextLabel")
+mbTitle.Size=UDim2.new(0,90,1,0); mbTitle.Position=UDim2.new(0,48,0,0)
+mbTitle.BackgroundTransparency=1; mbTitle.Text="ULTRA CL"
+mbTitle.TextColor3=C.text; mbTitle.Font=Enum.Font.GothamBold
+mbTitle.TextSize=11; mbTitle.ZIndex=13; mbTitle.Parent=MiniBar
+
+local mbStatus=Instance.new("TextLabel")
+mbStatus.Size=UDim2.new(0,60,1,0); mbStatus.Position=UDim2.new(1,-78,0,0)
+mbStatus.BackgroundTransparency=1; mbStatus.Text="OFF"
+mbStatus.TextColor3=C.subtext; mbStatus.Font=Enum.Font.Gotham
+mbStatus.TextSize=10; mbStatus.ZIndex=13; mbStatus.Parent=MiniBar
+
+local mbOpenBtn=Instance.new("TextButton")
+mbOpenBtn.Size=UDim2.new(0,30,0,26); mbOpenBtn.Position=UDim2.new(1,-34,0.5,-13)
+mbOpenBtn.BackgroundColor3=C.accent; mbOpenBtn.Text="↑"
+mbOpenBtn.TextColor3=C.white; mbOpenBtn.Font=Enum.Font.GothamBold
+mbOpenBtn.TextSize=14; mbOpenBtn.ZIndex=14; mbOpenBtn.Parent=MiniBar
+Instance.new("UICorner",mbOpenBtn).CornerRadius=UDim.new(0,8)
+mbOpenBtn.MouseEnter:Connect(function() Tween(mbOpenBtn,{BackgroundColor3=C.green}) end)
+mbOpenBtn.MouseLeave:Connect(function() Tween(mbOpenBtn,{BackgroundColor3=C.accent}) end)
+
+local function SyncMiniStatus(txt, color)
+    mbStatus.Text=(color==C.green) and "ON" or (color==C.orange) and "SL" or "OFF"
+    Tween(mbDot,   {BackgroundColor3=color or C.subtext})
+    Tween(mbStatus,{TextColor3=color or C.subtext})
+end
+
+local function SetStatus(txt, color)
+    StatusTxt.Text=txt
+    Tween(StatusDot,{BackgroundColor3=color or C.subtext})
+    Tween(StatusTxt,{TextColor3=color or C.subtext})
+    SyncMiniStatus(txt, color)
+end
+
+-- ══════════════════════════════════════════════
+-- BODY ROW
+-- ══════════════════════════════════════════════
+local BODY_Y = 48
+local BODY_H = H - BODY_Y - 10
+
+local function MakeTogglePill(parent, xPos, yPos, w, icon, label, colOn, colOff)
+    local card=Instance.new("Frame")
+    card.Size=UDim2.new(0,w,0,56); card.Position=UDim2.new(0,xPos,0,yPos)
+    card.BackgroundColor3=C.card; card.ZIndex=2; card.Parent=parent
+    Instance.new("UICorner",card).CornerRadius=UDim.new(0,12)
+    local cStroke=Instance.new("UIStroke",card); cStroke.Color=C.panel; cStroke.Thickness=1
+
+    local ico=Instance.new("TextLabel")
+    ico.Size=UDim2.new(0,26,0,26); ico.Position=UDim2.new(0,10,0,8)
+    ico.BackgroundTransparency=1; ico.Text=icon; ico.TextColor3=colOff
+    ico.Font=Enum.Font.GothamBold; ico.TextSize=16; ico.ZIndex=3; ico.Parent=card
+
+    local lbl=Instance.new("TextLabel")
+    lbl.Size=UDim2.new(1,-62,0,18); lbl.Position=UDim2.new(0,10,0,30)
+    lbl.BackgroundTransparency=1; lbl.Text=label; lbl.TextColor3=C.subtext
+    lbl.Font=Enum.Font.Gotham; lbl.TextSize=10
+    lbl.TextXAlignment=Enum.TextXAlignment.Left; lbl.ZIndex=3; lbl.Parent=card
+
+    local pill=Instance.new("Frame")
+    pill.Size=UDim2.new(0,38,0,20); pill.Position=UDim2.new(1,-46,0,10)
+    pill.BackgroundColor3=C.panel; pill.ZIndex=3; pill.Parent=card
+    Instance.new("UICorner",pill).CornerRadius=UDim.new(1,0)
+    local knob=Instance.new("Frame")
+    knob.Size=UDim2.new(0,14,0,14); knob.Position=UDim2.new(0,3,0.5,-7)
+    knob.BackgroundColor3=C.subtext; knob.ZIndex=4; knob.Parent=pill
+    Instance.new("UICorner",knob).CornerRadius=UDim.new(1,0)
+
+    local btn=Instance.new("TextButton")
+    btn.Size=UDim2.new(1,0,1,0); btn.BackgroundTransparency=1
+    btn.Text=""; btn.ZIndex=5; btn.Parent=card
+
+    local function SetState(on)
+        Tween(pill,{BackgroundColor3=on and colOn or C.panel})
+        Tween(knob,{
+            Position=on and UDim2.new(1,-17,0.5,-7) or UDim2.new(0,3,0.5,-7),
+            BackgroundColor3=on and C.white or C.subtext
+        })
+        Tween(ico,{TextColor3=on and colOn or colOff})
+        Tween(cStroke,{Color=on and colOn or C.panel})
+    end
+    return btn, SetState
+end
+
+local COL1_X = 10
+local COL1_W = 145
+local toggleCol=Instance.new("Frame")
+toggleCol.Size=UDim2.new(0,COL1_W,0,BODY_H); toggleCol.Position=UDim2.new(0,COL1_X,0,BODY_Y+4)
+toggleCol.BackgroundTransparency=1; toggleCol.Parent=MainFrame
+
+local function ColLabel(parent, txt)
+    local l=Instance.new("TextLabel")
+    l.Size=UDim2.new(1,0,0,14); l.Position=UDim2.new(0,2,0,0)
+    l.BackgroundTransparency=1; l.Text=txt; l.TextColor3=C.gold
+    l.Font=Enum.Font.GothamBold; l.TextSize=10
+    l.TextXAlignment=Enum.TextXAlignment.Left; l.ZIndex=3; l.Parent=parent
+end
+ColLabel(toggleCol,"  CONTROLS")
+
+local ToggleBtn, SetCamState   = MakeTogglePill(toggleCol,  0, 18, COL1_W,"🔒","CamLock",   C.green,  C.subtext)
+local ShiftBtn,  SetShiftState = MakeTogglePill(toggleCol,  0, 82, COL1_W,"⊕","Shift Lock", C.orange, C.subtext)
+
+local COL2_X = COL1_X + COL1_W + 8
+local COL2_W = 242
+local selectorCol=Instance.new("Frame")
+selectorCol.Size=UDim2.new(0,COL2_W,0,BODY_H); selectorCol.Position=UDim2.new(0,COL2_X,0,BODY_Y+4)
+selectorCol.BackgroundTransparency=1; selectorCol.Parent=MainFrame
+ColLabel(selectorCol,"  LOCK MODE")
+
+local function Make3PillRow(parent, yPos, rowH, items, getCurrent, onSelect)
+    local row=Instance.new("Frame")
+    row.Size=UDim2.new(1,0,0,rowH); row.Position=UDim2.new(0,0,0,yPos)
+    row.BackgroundColor3=C.card; row.ZIndex=2; row.Parent=parent
+    Instance.new("UICorner",row).CornerRadius=UDim.new(0,10)
+    Instance.new("UIStroke",row).Color=C.panel
+
+    local bW=((COL2_W-10)/#items)-3
+    local refs={}
+    for i,m in ipairs(items) do
+        local xp=4+(i-1)*(bW+3)
+        local b=Instance.new("TextButton")
+        b.Size=UDim2.new(0,bW,0,rowH-10); b.Position=UDim2.new(0,xp,0,5)
+        b.BackgroundColor3=(getCurrent()==m.id) and m.color or C.panel
+        b.Text=m.label; b.TextColor3=C.white
+        b.Font=Enum.Font.GothamBold; b.TextSize=11; b.ZIndex=4; b.Parent=row
+        Instance.new("UICorner",b).CornerRadius=UDim.new(0,7)
+        refs[m.id]={btn=b,color=m.color}
+
+        b.MouseButton1Click:Connect(function()
+            onSelect(m.id)
+            for id,r in pairs(refs) do
+                Tween(r.btn,{BackgroundColor3=(id==getCurrent()) and r.color or C.panel})
+            end
+        end)
+        b.MouseEnter:Connect(function() if getCurrent()~=m.id then Tween(b,{BackgroundColor3=C.card}) end end)
+        b.MouseLeave:Connect(function() if getCurrent()~=m.id then Tween(b,{BackgroundColor3=C.panel}) end end)
+    end
+    return refs
+end
+
+Make3PillRow(selectorCol, 18, 38,
+    {
+        {id="ultra",   label="⚡ Ultra",  color=C.cyan  },
+        {id="static",  label="🟣 Static", color=C.purple},
+        {id="camlock", label="🔵 Smooth", color=C.blue  },
+    },
+    function() return LockMode end,
+    function(id) LockMode=id end
+)
+
+local zoneLbl=Instance.new("TextLabel")
+zoneLbl.Size=UDim2.new(1,0,0,14); zoneLbl.Position=UDim2.new(0,2,0,62)
+zoneLbl.BackgroundTransparency=1; zoneLbl.Text="  TARGET ZONE"
+zoneLbl.TextColor3=C.gold; zoneLbl.Font=Enum.Font.GothamBold
+zoneLbl.TextSize=10; zoneLbl.TextXAlignment=Enum.TextXAlignment.Left
+zoneLbl.ZIndex=3; zoneLbl.Parent=selectorCol
+
+Make3PillRow(selectorCol, 78, 38,
+    {
+        {id="HumanoidRootPart", label="🔵 Body",   color=C.blue  },
+        {id="Head",             label="🟠 Head",   color=C.orange},
+        {id="Hitbox",           label="🎯 Smart",  color=C.green },  -- เปลี่ยน label
+    },
+    function() return TargetPart end,
+    function(id) TargetPart=id; ClearAllHistory() end
+)
+
+-- ─── คอลัมน์ 3: Player list ───
+local COL3_X = COL2_X + COL2_W + 8
+local COL3_W = W - COL3_X - 10
+local playerCol=Instance.new("Frame")
+playerCol.Size=UDim2.new(0,COL3_W,0,BODY_H); playerCol.Position=UDim2.new(0,COL3_X,0,BODY_Y+4)
+playerCol.BackgroundTransparency=1; playerCol.Parent=MainFrame
+ColLabel(playerCol,"  TARGET PLAYER")
+
+local Scrolling=Instance.new("ScrollingFrame")
+Scrolling.Size=UDim2.new(1,0,0,BODY_H-18); Scrolling.Position=UDim2.new(0,0,0,18)
+Scrolling.BackgroundColor3=C.card; Scrolling.ScrollBarThickness=3
+Scrolling.ScrollBarImageColor3=C.accent; Scrolling.BorderSizePixel=0
+Scrolling.Parent=playerCol
+Instance.new("UICorner",Scrolling).CornerRadius=UDim.new(0,10)
+Instance.new("UIStroke",Scrolling).Color=C.panel
+
+local UIList=Instance.new("UIListLayout")
+UIList.Padding=UDim.new(0,3); UIList.SortOrder=Enum.SortOrder.LayoutOrder; UIList.Parent=Scrolling
+local UIPad=Instance.new("UIPadding")
+UIPad.PaddingTop=UDim.new(0,4); UIPad.PaddingLeft=UDim.new(0,4)
+UIPad.PaddingRight=UDim.new(0,4); UIPad.Parent=Scrolling
+
+-- ── Crosshair + FOV ring ──
+local CrosshairGui=Instance.new("ScreenGui")
+CrosshairGui.ResetOnSpawn=false; CrosshairGui.IgnoreGuiInset=true
+CrosshairGui.DisplayOrder=10; CrosshairGui.ZIndexBehavior=Enum.ZIndexBehavior.Sibling
+CrosshairGui.Parent=LocalPlayer:WaitForChild("PlayerGui")
+
+local CFrame_=Instance.new("Frame")
+CFrame_.AnchorPoint=Vector2.new(.5,.5); CFrame_.Size=UDim2.new(0,48,0,48)
+CFrame_.Position=UDim2.new(.5,0,.5,0); CFrame_.BackgroundTransparency=1
+CFrame_.Visible=false; CFrame_.ZIndex=10; CFrame_.Parent=CrosshairGui
+
+local function CHLine(sz,pos,col)
+    local l=Instance.new("Frame"); l.Size=sz; l.Position=pos
+    l.AnchorPoint=Vector2.new(.5,.5); l.BackgroundColor3=col or C.accent
+    l.BorderSizePixel=0; l.ZIndex=11; l.Parent=CFrame_
+    Instance.new("UICorner",l).CornerRadius=UDim.new(1,0)
+    return l
+end
+CHLine(UDim2.new(0,12,0,2),UDim2.new(.5,-11,.5,0),C.white)
+CHLine(UDim2.new(0,12,0,2),UDim2.new(.5, 11,.5,0),C.white)
+CHLine(UDim2.new(0,2,0,12),UDim2.new(.5,0,.5,-11),C.white)
+CHLine(UDim2.new(0,2,0,12),UDim2.new(.5,0,.5, 11),C.white)
+local CHDot=CHLine(UDim2.new(0,4,0,4),UDim2.new(.5,0,.5,0),C.accent)
+CHDot.ZIndex=12
+
+local FOVRing=Instance.new("Frame")
+FOVRing.AnchorPoint=Vector2.new(.5,.5)
+FOVRing.Size=UDim2.new(0,FOVRadius*2,0,FOVRadius*2)
+FOVRing.Position=UDim2.new(.5,0,.5,0); FOVRing.BackgroundTransparency=1
+FOVRing.Visible=false; FOVRing.ZIndex=9; FOVRing.Parent=CrosshairGui
+Instance.new("UICorner",FOVRing).CornerRadius=UDim.new(1,0)
+local fStroke=Instance.new("UIStroke",FOVRing)
+fStroke.Color=C.accent; fStroke.Thickness=1; fStroke.Transparency=0.55
+
+-- ── Player list button ──
+local function MakePlayerBtn(plr, isSelected, isDead)
+    local row=Instance.new("Frame")
+    row.Size=UDim2.new(1,-2,0,30); row.BackgroundColor3=isSelected and C.green or C.panel
+    Instance.new("UICorner",row).CornerRadius=UDim.new(0,8)
+    if isSelected then
+        local rs=Instance.new("UIStroke",row); rs.Color=C.green; rs.Thickness=1
+    end
+    row.Parent=Scrolling
+
+    local avatar=Instance.new("Frame")
+    avatar.Size=UDim2.new(0,20,0,20); avatar.Position=UDim2.new(0,5,0.5,-10)
+    avatar.BackgroundColor3=isSelected and C.white or (isDead and C.accentDim or C.card)
+    avatar.Parent=row
+    Instance.new("UICorner",avatar).CornerRadius=UDim.new(1,0)
+    local avatarTxt=Instance.new("TextLabel")
+    avatarTxt.Size=UDim2.new(1,0,1,0); avatarTxt.BackgroundTransparency=1
+    avatarTxt.Text=isDead and "💀" or string.sub(plr.Name,1,1):upper()
+    avatarTxt.TextColor3=isSelected and C.green or C.subtext
+    avatarTxt.Font=Enum.Font.GothamBold; avatarTxt.TextSize=10; avatarTxt.Parent=avatar
+
+    local nameLbl=Instance.new("TextLabel")
+    nameLbl.Size=UDim2.new(1,-68,1,0); nameLbl.Position=UDim2.new(0,30,0,0)
+    nameLbl.BackgroundTransparency=1; nameLbl.Text=plr.Name
+    nameLbl.TextColor3=isSelected and C.white or (isDead and C.subtext or C.text)
+    nameLbl.Font=isSelected and Enum.Font.GothamBold or Enum.Font.Gotham
+    nameLbl.TextSize=11; nameLbl.TextXAlignment=Enum.TextXAlignment.Left; nameLbl.Parent=row
+
+    local badge=Instance.new("Frame")
+    badge.Size=UDim2.new(0,32,0,16); badge.Position=UDim2.new(1,-36,0.5,-8)
+    badge.BackgroundColor3=isSelected and C.green or (isDead and C.accentDim or Color3.fromRGB(25,25,40))
+    badge.Parent=row
+    Instance.new("UICorner",badge).CornerRadius=UDim.new(0,4)
+    local badgeTxt=Instance.new("TextLabel")
+    badgeTxt.Size=UDim2.new(1,0,1,0); badgeTxt.BackgroundTransparency=1
+    badgeTxt.Text=isSelected and "LOCK" or (isDead and "DEAD" or "LIVE")
+    badgeTxt.TextColor3=isSelected and C.bg or (isDead and C.accent or C.subtext)
+    badgeTxt.Font=Enum.Font.GothamBold; badgeTxt.TextSize=8; badgeTxt.Parent=badge
+
+    local hit=Instance.new("TextButton")
+    hit.Size=UDim2.new(1,0,1,0); hit.BackgroundTransparency=1
+    hit.Text=""; hit.ZIndex=5; hit.Parent=row
+    return hit
+end
+
+-- ================== Death hooks ==================
+local deathConn, respawnConn
+
+local function HookDeath()
+    if deathConn   then deathConn:Disconnect()   end
+    if respawnConn then respawnConn:Disconnect() end
+    if not SelectedPlayer then return end
+    local function hook(char)
+        if not char then return end
+        local hum=char:WaitForChild("Humanoid",5)
+        if not hum then return end
+        deathConn=hum.Died:Connect(function()
+            ClearAllHistory()
+            task.defer(function()
+                if SelectedPlayer then
+                    SetStatus("💀 "..SelectedPlayer.Name.." ตายแล้ว", C.accentDim)
+                end
+            end)
+        end)
+    end
+    hook(SelectedPlayer.Character)
+    respawnConn=SelectedPlayer.CharacterAdded:Connect(function(char)
+        ClearAllHistory(); hook(char)
+    end)
+end
+
+local function SetSelectedPlayer(plr)
+    SelectedPlayer=plr; _stickyFrames=0; ClearAllHistory(); HookDeath()
+end
+
+-- ================== UpdatePlayerList ==================
+local UpdatePlayerList
+UpdatePlayerList = function()
+    for _,v in pairs(Scrolling:GetChildren()) do
+        if v:IsA("Frame") then v:Destroy() end
+    end
+
+    local autoRow=Instance.new("Frame")
+    autoRow.Size=UDim2.new(1,-2,0,38)
+    autoRow.BackgroundColor3=(not SelectedPlayer) and C.blue or C.panel
+    Instance.new("UICorner",autoRow).CornerRadius=UDim.new(0,9)
+    if not SelectedPlayer then
+        local as=Instance.new("UIStroke",autoRow); as.Color=C.blue; as.Thickness=1
+    end
+    autoRow.Parent=Scrolling
+
+    local autoIco=Instance.new("Frame")
+    autoIco.Size=UDim2.new(0,24,0,24); autoIco.Position=UDim2.new(0,7,0.5,-12)
+    autoIco.BackgroundColor3=(not SelectedPlayer) and C.blue or C.card; autoIco.Parent=autoRow
+    Instance.new("UICorner",autoIco).CornerRadius=UDim.new(1,0)
+    local autoIcoTxt=Instance.new("TextLabel")
+    autoIcoTxt.Size=UDim2.new(1,0,1,0); autoIcoTxt.BackgroundTransparency=1
+    autoIcoTxt.Text="⊕"; autoIcoTxt.Font=Enum.Font.GothamBold; autoIcoTxt.TextSize=12
+    autoIcoTxt.TextColor3=(not SelectedPlayer) and C.white or C.subtext; autoIcoTxt.Parent=autoIco
+
+    local autoLbl=Instance.new("TextLabel")
+    autoLbl.Size=UDim2.new(1,-50,1,0); autoLbl.Position=UDim2.new(0,38,0,0)
+    autoLbl.BackgroundTransparency=1; autoLbl.Text="Auto FOV Lock"
+    autoLbl.TextColor3=(not SelectedPlayer) and C.white or C.subtext
+    autoLbl.Font=(not SelectedPlayer) and Enum.Font.GothamBold or Enum.Font.Gotham
+    autoLbl.TextSize=12; autoLbl.TextXAlignment=Enum.TextXAlignment.Left; autoLbl.Parent=autoRow
+
+    local autoHit=Instance.new("TextButton")
+    autoHit.Size=UDim2.new(1,0,1,0); autoHit.BackgroundTransparency=1
+    autoHit.Text=""; autoHit.ZIndex=5; autoHit.Parent=autoRow
+    autoHit.MouseButton1Click:Connect(function()
+        SetSelectedPlayer(nil); UpdatePlayerList()
+    end)
+
+    for _,plr in ipairs(Players:GetPlayers()) do
+        if plr~=LocalPlayer then
+            local sel=SelectedPlayer==plr
+            local dead=false
+            if plr.Character then
+                local h=plr.Character:FindFirstChildOfClass("Humanoid")
+                if h and h.Health<=0 then dead=true end
+            end
+            local hit=MakePlayerBtn(plr,sel,dead)
+            hit.MouseButton1Click:Connect(function()
+                SetSelectedPlayer(plr); UpdatePlayerList()
+            end)
+        end
+    end
+
+    task.defer(function()
+        Scrolling.CanvasSize=UDim2.new(0,0,0,UIList.AbsoluteContentSize.Y+10)
+    end)
+end
+
+-- ================== Main Loop v13 ==================
+local mainConn
+local _lastStatus  = ""
+local LERP_ULTRA   = 0.97
+local LERP_CAMLOCK = 0.28
+local UI_UPDATE_RATE = 15
+
+local function StartLoop()
+    if mainConn then return end
+    mainConn=RunService.RenderStepped:Connect(function(dt)
+        if not CamLockEnabled and not ShiftLockEnabled then return end
+        _visFrame = _visFrame + 1
+        UpdatePing(dt)
+
+        local target = GetTarget()
+        if target then PushHistory(target, target.AssemblyLinearVelocity) end
+
+        if not target then
+            if _lastHadTarget ~= false then
+                _lastHadTarget = false
+                Tween(CHDot,{BackgroundColor3=C.subtext})
+                if SelectedPlayer then
+                    SetStatus("⏳ รอ: "..SelectedPlayer.Name, C.subtext)
+                else
+                    SetStatus(ShiftLockEnabled and "ไม่พบเป้าใน FOV" or "ไม่พบเป้า", C.subtext)
+                end
+            end
+            return
+        end
+
+        -- ── คำนวณ predicted position ──
+        local pred
+
+        if LockMode == "static" then
+            -- Static: position ปัจจุบัน 100%
+            if TargetPart == "Hitbox" then
+                local char = target.Parent
+                local root = char and char:FindFirstChild("HumanoidRootPart") or target
+                local sp, _ = SmartHitboxPoint(char, root, dt)
+                pred = sp
+            else
+                pred = target.Position
+            end
+
+        elseif TargetPart == "Hitbox" then
+            -- Smart Hitbox: คำนวณ predicted point จาก engine
+            local char = target.Parent
+            local root  = char and char:FindFirstChild("HumanoidRootPart") or target
+            local sp, _ = SmartHitboxPoint(char, root, dt)
+            pred = sp
+
+        else
+            -- Body / Head: 3rd-order prediction
+            pred = PredictPosition(target, dt)
+        end
+
+        -- ── Apply camera ──
+        local newCF = CFrame.lookAt(Camera.CFrame.Position, pred)
+
+        if LockMode == "ultra" then
+            local alpha = 1 - (1 - LERP_ULTRA) ^ (dt * 60)
+            Camera.CFrame = Camera.CFrame:Lerp(newCF, alpha)
+        elseif LockMode == "static" then
+            Camera.CFrame = newCF
+        else
+            local fpsClamp = math.clamp(dt * 60, 0.4, 2.0)
+            Camera.CFrame  = Camera.CFrame:Lerp(newCF, math.min(LERP_CAMLOCK * fpsClamp, 0.55))
+        end
+
+        -- ── อัพเดท UI (throttled) ──
+        if _lastHadTarget ~= true or (_visFrame % UI_UPDATE_RATE == 0) then
+            _lastHadTarget = true
+            local name = (target.Parent and target.Parent.Name) or "?"
+            if ShiftLockEnabled then
+                pcall(function() Mouse.Hit=CFrame.new(pred) end)
+                if _lastDotColor ~= C.green then
+                    Tween(CHDot,{BackgroundColor3=C.green}); _lastDotColor=C.green
+                end
+                local modeTag=LockMode=="static" and "🟣" or (LockMode=="ultra" and "⚡" or "🔵")
+                SetStatus(modeTag.." Shift → "..name, C.green)
+            elseif CamLockEnabled then
+                if _lastDotColor ~= C.green then
+                    Tween(CHDot,{BackgroundColor3=C.green}); _lastDotColor=C.green
+                end
+                local modeTag=LockMode=="static" and "🟣 Static"
+                    or (LockMode=="ultra" and "⚡ Ultra" or "🔵 Smooth")
+                SetStatus("🟢 "..modeTag.." → "..name, C.green)
+            end
+        elseif ShiftLockEnabled then
+            pcall(function() Mouse.Hit=CFrame.new(pred) end)
+        end
+    end)
+end
+
+local function StopLoop()
+    if mainConn then mainConn:Disconnect(); mainConn=nil end
+    _lastHadTarget=nil; _lastDotColor=nil
+    _visCache={}; _boneCache={}; _hitboxCache={}; _stickyFrames=0
+end
+
+local function RefreshLoop()
+    if CamLockEnabled or ShiftLockEnabled then StartLoop()
+    else StopLoop(); SetStatus("ปิดอยู่", C.subtext) end
+end
+
+-- ================== Button wiring ==================
+MiniBar:GetPropertyChangedSignal("Position"):Connect(function()
+    if MiniBar.Visible and not _uiTweening then savedMiniPos=MiniBar.Position end
+end)
+
+HideBtn.MouseButton1Click:Connect(function()
+    savedUIPos=MainFrame.Position; _uiTweening=true
+    Tween(MainFrame,
+        {Position=UDim2.new(MainFrame.Position.X.Scale,MainFrame.Position.X.Offset,-0.25,0),
+         BackgroundTransparency=0.4},
+        0.22,Enum.EasingStyle.Back,Enum.EasingDirection.In)
+    task.delay(0.23,function()
+        MainFrame.Visible=false; MainFrame.BackgroundTransparency=0
+        if savedMiniPos then
+            MiniBar.Position=savedMiniPos
+        else
+            local vp=workspace.CurrentCamera.ViewportSize
+            local mfX=savedUIPos.X.Scale*vp.X+savedUIPos.X.Offset
+            local mfY=savedUIPos.Y.Scale*vp.Y+savedUIPos.Y.Offset
+            local clX=math.clamp(mfX+W/2-MB_W/2, 4, vp.X-MB_W-4)
+            local clY=math.clamp(mfY, 4, vp.Y-MB_H-4)
+            MiniBar.Position=UDim2.new(0,clX,0,clY); savedMiniPos=MiniBar.Position
+        end
+        MiniBar.Size=UDim2.new(0,34,0,MB_H); MiniBar.Visible=true
+        Tween(MiniBar,{Size=UDim2.new(0,MB_W,0,MB_H)},0.28,Enum.EasingStyle.Back,Enum.EasingDirection.Out)
+        task.delay(0.30,function() _uiTweening=false end)
+    end)
+end)
+
+mbOpenBtn.MouseButton1Click:Connect(function()
+    local targetPos=savedUIPos or DEFAULT_POS; _uiTweening=true; savedMiniPos=MiniBar.Position
+    Tween(MiniBar,{Size=UDim2.new(0,34,0,MB_H)},0.18,Enum.EasingStyle.Back,Enum.EasingDirection.In)
+    task.delay(0.19,function()
+        MiniBar.Visible=false; MiniBar.Size=UDim2.new(0,MB_W,0,MB_H)
+        MainFrame.Position=UDim2.new(targetPos.X.Scale,targetPos.X.Offset,targetPos.Y.Scale-0.05,targetPos.Y.Offset)
+        MainFrame.Visible=true
+        Tween(MainFrame,{Position=targetPos},0.28,Enum.EasingStyle.Back,Enum.EasingDirection.Out)
+        task.delay(0.30,function() _uiTweening=false end)
+    end)
+end)
+
+ToggleBtn.MouseButton1Click:Connect(function()
+    CamLockEnabled=not CamLockEnabled; SetCamState(CamLockEnabled)
+    if not CamLockEnabled then ClearAllHistory() end
+    RefreshLoop()
+end)
+
+ShiftBtn.MouseButton1Click:Connect(function()
+    ShiftLockEnabled=not ShiftLockEnabled; SetShiftState(ShiftLockEnabled)
+    CFrame_.Visible=ShiftLockEnabled; FOVRing.Visible=ShiftLockEnabled
+    if not ShiftLockEnabled then ClearAllHistory() end
+    RefreshLoop()
+end)
+
+-- ================== Init ==================
+Players.PlayerAdded:Connect(function() task.wait(0.5); UpdatePlayerList() end)
+Players.PlayerRemoving:Connect(function()
+    task.wait(0.1)
+    if SelectedPlayer and not SelectedPlayer.Parent then SetSelectedPlayer(nil) end
+    UpdatePlayerList()
+end)
+
+_uiTweening=true
+MainFrame.Position=UDim2.new(0.5,-W/2,-0.15,0)
+task.wait(0.5)
+Tween(MainFrame,{Position=DEFAULT_POS},0.35,Enum.EasingStyle.Back,Enum.EasingDirection.Out)
+task.wait(0.4)
+_uiTweening=false; savedUIPos=DEFAULT_POS
+
+UpdatePlayerList()
+
+print("✅ Ultra CamLock v13 | Smart Hitbox Engine | 9-Factor Hit Probability | Mobile Ready")
